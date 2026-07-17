@@ -1,0 +1,27 @@
+# Environment files — never commit credentials
+.env
+.env.test
+.env.example
+
+# Build output
+dist/
+node_modules/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Test coverage
+coverage/
+
+# TypeScript incremental build info
+*.tsbuildinfo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local test helpers
+test.bat
+jest-e2e.json
+test/

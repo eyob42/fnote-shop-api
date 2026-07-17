@@ -1,0 +1,458 @@
+// ============================================================================
+// የፍኖተ ትጉሃን ሰንበት ትምህርት ቤት - የሱቆች መቆጣጠሪያ ሶፍትዌር
+// Prisma Schema — FINAL (v2): multi-item cart, no VAT/discount, severity tiers
+// PostgreSQL, offline-first, dual-shop (LAYGNAW / TACHNAW)
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ----------------------------------------------------------------------------
+// ENUMS
+// ----------------------------------------------------------------------------
+
+enum ShopLocation {
+  LAYGNAW
+  TACHNAW
+}
+
+enum UserRole {
+  ADMIN
+  ACCOUNTING
+  PURCHASING
+  SELLER
+}
+
+enum CycleStatus {
+  OPEN
+  PENDING_APPROVAL
+  LOCKED
+}
+
+enum DiscrepancyStatus {
+  UNRESOLVED
+  REVIEWED
+  RESOLVED
+}
+
+// Assigned automatically from |stockBalanceAfter| at flag time.
+// INFO: magnitude <= 2  |  WARN: 3-9  |  CRITICAL: >= 10
+enum DiscrepancySeverity {
+  INFO
+  WARN
+  CRITICAL
+}
+
+enum VarianceStatus {
+  UNRESOLVED
+  RESOLVED
+}
+
+enum WriteOffReason {
+  DAMAGED
+  BROKEN
+  EXPIRED_UNSOLD
+  OTHER
+}
+
+// ----------------------------------------------------------------------------
+// USERS
+// ----------------------------------------------------------------------------
+
+model User {
+  id           String        @id @default(uuid())
+  username     String        @unique // shop.tachnaw / usergz.solomon / useracc.aster / admin.abebe
+  role         UserRole
+  fullName     String
+  homeShop     ShopLocation?
+  passwordHash String
+  isActive     Boolean       @default(true)
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  salesTransactions     SalesTransaction[]        @relation("SellerSales")
+  stockBatchesReported  StockBatch[]               @relation("BatchReceivedBy")
+  cashHandovers         CashHandoverLedger[]       @relation("HandoverReportedBy")
+  handoversAsSeller     CashHandoverLedger[]       @relation("HandoverForSeller")
+  cashVarianceAudits    CashVarianceAudit[]        @relation("VarianceForSeller")
+  varianceResolutions   CashVarianceAudit[]        @relation("VarianceResolvedBy")
+  writeOffsReported     InventoryWriteOff[]        @relation("WriteOffReportedBy")
+  expensesReported      ExpenseEntry[]             @relation("ExpenseReportedBy")
+  cyclesLocked          CycleBucket[]              @relation("CycleLockedBy")
+  auditLogEntries       AuditLog[]                 @relation("AuditPerformedBy")
+  discrepanciesReviewed InventoryDiscrepancyLog[]  @relation("DiscrepancyReviewedBy")
+  saleCorrections       SaleCorrection[]            @relation("CorrectionAppliedBy")
+
+  @@index([role])
+  @@index([homeShop])
+}
+
+// ----------------------------------------------------------------------------
+// PRODUCTS & STOCK
+// ----------------------------------------------------------------------------
+
+model Product {
+  id           String   @id @default(uuid())
+  name         String
+  unit         String   @default("piece")
+  // Admin-only: the authoritative selling price used by the server at sale time.
+  // NULL means the product has no price set yet — sales will be rejected until
+  // an admin sets it. This prevents a seller from inventing an arbitrary price.
+  sellingPrice Decimal? @db.Decimal(12, 2)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  stockBatches    StockBatch[]
+  lineItems       SalesLineItem[]
+  discrepancyLogs InventoryDiscrepancyLog[]
+
+  @@index([name])
+}
+
+model StockBatch {
+  id                String       @id @default(uuid())
+  product           Product      @relation(fields: [productId], references: [id])
+  productId         String
+  shop              ShopLocation
+  unitCost          Decimal      @db.Decimal(12, 2)
+  quantityOriginal  Int
+  quantityRemaining Int
+  receivedBy        User         @relation("BatchReceivedBy", fields: [receivedById], references: [id])
+  receivedById      String
+  purchasedAt       DateTime     @default(now())
+  createdAt         DateTime     @default(now())
+
+  consumptions           SaleBatchConsumption[]
+  correctionConsumptions CorrectionBatchConsumption[]
+  writeOffs              InventoryWriteOff[]
+
+  @@index([productId, shop, purchasedAt]) // FIFO lookup: oldest batch, same shop
+  @@index([shop])
+}
+
+// ----------------------------------------------------------------------------
+// CYCLES
+// ----------------------------------------------------------------------------
+
+model CycleBucket {
+  id             String      @id @default(uuid())
+  ethiopianYear  Int
+  ethiopianMonth Int
+  cycleNumber    Int // 1 = days 1-15, 2 = days 16-30
+  startDate      DateTime
+  endDate        DateTime
+  status         CycleStatus @default(OPEN)
+  lockedBy       User?       @relation("CycleLockedBy", fields: [lockedById], references: [id])
+  lockedById     String?
+  lockedAt       DateTime?
+  createdAt      DateTime    @default(now())
+
+  salesTransactions SalesTransaction[]
+  cashHandovers     CashHandoverLedger[]
+  discrepancyLogs   InventoryDiscrepancyLog[]
+  writeOffs         InventoryWriteOff[]
+  expenses          ExpenseEntry[]
+
+  @@unique([ethiopianYear, ethiopianMonth, cycleNumber])
+  @@index([status])
+}
+
+// ----------------------------------------------------------------------------
+// SALES — parent (cart/receipt) + child (line items). No VAT, no discount.
+// ----------------------------------------------------------------------------
+
+model SalesTransaction {
+  id     String       @id @default(uuid())
+  seller User         @relation("SellerSales", fields: [sellerId], references: [id])
+  sellerId String
+  shop   ShopLocation
+
+  cycle   CycleBucket @relation(fields: [cycleId], references: [id]) // assigned by device time
+  cycleId String
+
+  transactionTime DateTime // device-recorded, authoritative for cycle assignment
+  syncedAt        DateTime?
+  receiptNumber   Int // sequential per shop/device
+
+  totalAmount Decimal @db.Decimal(12, 2) // = sum(lineItems.lineTotal), no VAT/discount
+
+  lineItems  SalesLineItem[]
+  correction SaleCorrection?
+
+  @@index([cycleId])
+  @@index([shop, transactionTime])
+  @@index([sellerId])
+}
+
+model SalesLineItem {
+  id            String           @id @default(uuid())
+  transaction   SalesTransaction @relation(fields: [transactionId], references: [id])
+  transactionId String
+  product       Product          @relation(fields: [productId], references: [id])
+  productId     String
+  quantity      Int
+  unitPrice     Decimal          @db.Decimal(12, 2)
+  lineTotal     Decimal          @db.Decimal(12, 2) // quantity * unitPrice, no extra math layers
+
+  consumptions SaleBatchConsumption[]
+
+  @@index([transactionId])
+  @@index([productId])
+}
+
+// FIFO resolver: one line item may draw from multiple stock batches.
+model SaleBatchConsumption {
+  id             String        @id @default(uuid())
+  lineItem       SalesLineItem @relation(fields: [lineItemId], references: [id])
+  lineItemId     String
+  stockBatch     StockBatch    @relation(fields: [stockBatchId], references: [id])
+  stockBatchId   String
+  quantityTaken  Int
+  unitCostAtTime Decimal       @db.Decimal(12, 2) // snapshot for stable COGS/profit history
+  createdAt      DateTime      @default(now()) // needed so a correction can deterministically reverse most-recent-first
+
+  reversal SaleBatchReversal? // set if a correction later returned this consumption's stock
+
+  @@index([lineItemId])
+  @@index([stockBatchId])
+}
+
+// ----------------------------------------------------------------------------
+// CASH HANDOVER & VARIANCE
+// ----------------------------------------------------------------------------
+
+model CashHandoverLedger {
+  id      String       @id @default(uuid())
+  cycle   CycleBucket  @relation(fields: [cycleId], references: [id])
+  cycleId String
+  shop    ShopLocation
+
+  // Added: without this, a correction has no reliable way to find "this
+  // seller's" handover among possibly several in the same shop/cycle.
+  seller   User   @relation("HandoverForSeller", fields: [sellerId], references: [id])
+  sellerId String
+
+  reportedBy   User   @relation("HandoverReportedBy", fields: [reportedById], references: [id])
+  reportedById String
+
+  systemExpectedCash  Decimal @db.Decimal(12, 2)
+  actualCashCollected Decimal @db.Decimal(12, 2)
+  variance            Decimal @db.Decimal(12, 2) // actual - expected
+
+  bankDepositReference String?
+  handedOverAt          DateTime @default(now())
+
+  varianceAudit CashVarianceAudit?
+
+  @@index([cycleId, shop])
+  @@index([sellerId, cycleId])
+}
+
+model CashVarianceAudit {
+  id         String             @id @default(uuid())
+  handover   CashHandoverLedger @relation(fields: [handoverId], references: [id])
+  handoverId String             @unique
+
+  seller   User   @relation("VarianceForSeller", fields: [sellerId], references: [id])
+  sellerId String
+
+  varianceAmount Decimal        @db.Decimal(12, 2)
+  status         VarianceStatus @default(UNRESOLVED)
+
+  resolutionNote String?
+  resolvedBy     User?     @relation("VarianceResolvedBy", fields: [resolvedById], references: [id])
+  resolvedById   String?
+  resolvedAt     DateTime?
+
+  createdAt DateTime @default(now())
+
+  @@index([status])
+  @@index([sellerId])
+}
+
+// ----------------------------------------------------------------------------
+// INVENTORY DISCREPANCY — negative stock from offline sync
+// ----------------------------------------------------------------------------
+
+model InventoryDiscrepancyLog {
+  id        String              @id @default(uuid())
+  cycle     CycleBucket         @relation(fields: [cycleId], references: [id])
+  cycleId   String
+  shop      ShopLocation
+  product   Product             @relation(fields: [productId], references: [id])
+  productId String
+
+  stockBalanceAfter Int
+  severity          DiscrepancySeverity // derived from |stockBalanceAfter| at flag time
+  triggeringSaleIds String[]
+
+  status         DiscrepancyStatus @default(UNRESOLVED)
+  reviewedBy     User?             @relation("DiscrepancyReviewedBy", fields: [reviewedById], references: [id])
+  reviewedById   String?
+  reviewedAt     DateTime?
+  resolutionNote String? // e.g. "Automated inventory restoration via SaleCorrection ID: ..."
+
+  flaggedAt DateTime @default(now())
+
+  @@index([status])
+  @@index([severity])
+  @@index([shop, cycleId])
+}
+
+// ----------------------------------------------------------------------------
+// WRITE-OFFS
+// ----------------------------------------------------------------------------
+
+model InventoryWriteOff {
+  id           String         @id @default(uuid())
+  stockBatch   StockBatch     @relation(fields: [stockBatchId], references: [id])
+  stockBatchId String
+  shop         ShopLocation
+  quantity     Int
+  reason       WriteOffReason
+  note         String?
+  costImpact   Decimal        @db.Decimal(12, 2)
+
+  reportedBy   User   @relation("WriteOffReportedBy", fields: [reportedById], references: [id])
+  reportedById String
+
+  cycle   CycleBucket @relation(fields: [cycleId], references: [id])
+  cycleId String
+
+  createdAt DateTime @default(now())
+
+  @@index([cycleId, shop])
+}
+
+// ----------------------------------------------------------------------------
+// EXPENSES
+// ----------------------------------------------------------------------------
+
+model ExpenseEntry {
+  id       String       @id @default(uuid())
+  shop     ShopLocation
+  cycle    CycleBucket  @relation(fields: [cycleId], references: [id])
+  cycleId  String
+  category String
+  amount   Decimal      @db.Decimal(12, 2)
+  note     String?
+
+  reportedBy   User   @relation("ExpenseReportedBy", fields: [reportedById], references: [id])
+  reportedById String
+
+  createdAt DateTime @default(now())
+
+  @@index([cycleId, shop])
+}
+
+// ----------------------------------------------------------------------------
+// SALE CORRECTIONS — compensating transactions, not edits.
+// An admin records what actually happened vs what the seller entered.
+// The original SalesTransaction row is never modified — this record sits
+// alongside it and the cycle summary logic accounts for the delta.
+// ----------------------------------------------------------------------------
+
+enum CorrectionReason {
+  WRONG_QUANTITY    // seller mis-counted
+  WRONG_PRODUCT     // seller selected wrong item
+  DUPLICATE_ENTRY   // same sale entered twice
+  OTHER
+}
+
+model SaleCorrection {
+  id                    String             @id @default(uuid())
+  originalTransaction   SalesTransaction   @relation(fields: [originalTransactionId], references: [id])
+  originalTransactionId String             @unique // one correction per transaction max
+
+  // The corrected line items — same shape as a normal sale, but these
+  // represent the truth. Delta vs original is computed at report time.
+  correctedLineItems    CorrectionLineItem[]
+  batchReversals        SaleBatchReversal[] // stock returned when a quantity was corrected DOWN
+
+  reason     CorrectionReason
+  adminNote  String           // mandatory: admin must explain what was wrong
+
+  correctedBy   User   @relation("CorrectionAppliedBy", fields: [correctedById], references: [id])
+  correctedById String
+
+  createdAt DateTime @default(now())
+
+  @@index([correctedById])
+}
+
+model CorrectionLineItem {
+  id           String         @id @default(uuid())
+  correction   SaleCorrection @relation(fields: [correctionId], references: [id])
+  correctionId String
+  productId    String
+  quantity     Int
+  unitPrice    Decimal        @db.Decimal(12, 2) // server-looked-up at correction time, never client-supplied
+  lineTotal    Decimal        @db.Decimal(12, 2)
+
+  // Populated only when the corrected quantity is HIGHER than the original
+  // for this product — i.e. additional stock had to be consumed, mirroring
+  // SaleBatchConsumption on a normal sale.
+  additionalConsumptions CorrectionBatchConsumption[]
+
+  @@index([correctionId])
+}
+
+// Tracks stock RETURNED to its original batch when a correction reduces a
+// quantity. Never mutates or deletes the original SaleBatchConsumption row —
+// this is an additive, fully traceable reversal record.
+model SaleBatchReversal {
+  id                     String               @id @default(uuid())
+  correction             SaleCorrection       @relation(fields: [correctionId], references: [id])
+  correctionId           String
+  originalConsumption    SaleBatchConsumption @relation(fields: [originalConsumptionId], references: [id])
+  originalConsumptionId  String               @unique // one reversal per original consumption row, at most
+  quantityReturned       Int
+  createdAt              DateTime             @default(now())
+
+  @@index([correctionId])
+}
+
+// Tracks NEW stock consumed when a correction INCREASES a quantity beyond
+// what was originally sold. Symmetric to SaleBatchConsumption, but scoped to
+// the correction rather than the original sale, so the original line item's
+// consumption history is never altered.
+model CorrectionBatchConsumption {
+  id                   String             @id @default(uuid())
+  correctionLineItem   CorrectionLineItem @relation(fields: [correctionLineItemId], references: [id])
+  correctionLineItemId String
+  stockBatch           StockBatch         @relation(fields: [stockBatchId], references: [id])
+  stockBatchId         String
+  quantityTaken        Int
+  unitCostAtTime       Decimal            @db.Decimal(12, 2)
+
+  @@index([correctionLineItemId])
+  @@index([stockBatchId])
+}
+
+// ----------------------------------------------------------------------------
+// AUDIT LOG — insert-only; enforce via DB grant, see NOTE below
+// ----------------------------------------------------------------------------
+
+model AuditLog {
+  id            String   @id @default(uuid())
+  performedBy   User     @relation("AuditPerformedBy", fields: [performedById], references: [id])
+  performedById String
+  entityType    String
+  entityId      String
+  action        String
+  details       String
+  createdAt     DateTime @default(now())
+
+  // NOTE: enforce true immutability with:
+  // REVOKE UPDATE, DELETE ON audit_log FROM app_role;
+  // Even admin.* accounts must never get UPDATE/DELETE at the DB grant level.
+
+  @@index([entityType, entityId])
+  @@index([performedById])
+}
